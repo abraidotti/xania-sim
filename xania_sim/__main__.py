@@ -54,6 +54,13 @@ def main() -> None:
     cu.add_argument("--minutes", type=float, default=15)
     cu.add_argument("--port", type=int, default=9100)
     cu.add_argument("--no-record", action="store_true", help="don't record a crash in the lore database")
+    fz = sub.add_parser("fuzz", help="drive every command with awkward arguments on a test MUD, watching for crashes")
+    fz.add_argument("--seed", type=int, default=0, help="seed for the (deterministic) argument generator")
+    fz.add_argument("--minutes", type=float, default=30)
+    fz.add_argument("--immortal", action="store_true", help="also fuzz the immortal-only commands from the director")
+    fz.add_argument("--only", default=None, help="comma-separated command names to fuzz (default: all)")
+    fz.add_argument("--port", type=int, default=9110)
+    fz.add_argument("--no-record", action="store_true", help="don't record crashes/bugs in the lore database")
     sub.add_parser("report", help="print the latest runs and findings")
     co = sub.add_parser("companions", help="a roster of bots living on your MUD (see roster.example.toml)")
     co.add_argument("--roster", default="roster.toml")
@@ -102,6 +109,30 @@ def main() -> None:
             print(chr(10).join(r.report.splitlines()[:30]))
         else:
             print("no crash")
+    elif args.cmd == "fuzz":
+        from .fuzz import fuzz
+
+        only = {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
+        r = asyncio.run(fuzz(args.seed, args.minutes, args.immortal, only, args.port, record=not args.no_record))
+        print(f"{r.tried} commands tried across {r.commands} command names in {r.seconds:.0f} s "
+              f"({len(r.skipped)} skipped, {len(r.errors)} timeouts or dropped connections)")
+        for e in r.errors[:5]:
+            print(f"  error: {e}")
+        if r.crashes:
+            print(f"\nXANIA CRASHED {len(r.crashes)} time(s):")
+            for c in r.crashes:
+                print(f"  trigger: {c.command}" + ("" if c.minimal else "  [not isolated to one command]"))
+                print("    " + "\n    ".join(c.report.splitlines()[:12]))
+        else:
+            print("no crash")
+        if r.bugs:
+            print(f"\nxania logged {len(r.bugs)} distinct BUG line(s):")
+            for m in r.bugs[:20]:
+                print(f"  BUG: {m}")
+        if r.slow:
+            print(f"\n{len(r.slow)} slow command(s) (> 5 s):")
+            for cmd, secs in r.slow[:20]:
+                print(f"  {secs:>5.1f}s  {cmd}")
     elif args.cmd in ("companion", "level"):
         play.run(args)
     elif args.cmd == "status":
