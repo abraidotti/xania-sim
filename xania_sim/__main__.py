@@ -54,6 +54,12 @@ def main() -> None:
     cu.add_argument("--minutes", type=float, default=15)
     cu.add_argument("--port", type=int, default=9100)
     cu.add_argument("--no-record", action="store_true", help="don't record a crash in the lore database")
+    he = sub.add_parser("helps", help="a bot asks the test MUD for help on every command, skill, spell ... and "
+                                      "records the gaps")
+    he.add_argument("--immortal", action="store_true", help="the immortal commands, asked by the director")
+    he.add_argument("--port", type=int, default=9120)
+    he.add_argument("--no-record", action="store_true", help="don't record the gaps in the lore database")
+    he.add_argument("--only", help="comma-separated topics, e.g. bash,'magic missile',recall")
     sub.add_parser("report", help="print the latest runs and findings")
     co = sub.add_parser("companions", help="a roster of bots living on your MUD (see roster.example.toml)")
     co.add_argument("--roster", default="roster.toml")
@@ -102,6 +108,11 @@ def main() -> None:
             print(chr(10).join(r.report.splitlines()[:30]))
         else:
             print("no crash")
+    elif args.cmd == "helps":
+        from .helps import main as helps_main
+
+        helps_main(args.port, args.immortal, not args.no_record,
+                   [t.strip().strip("'\"") for t in args.only.split(",")] if args.only else None)
     elif args.cmd in ("companion", "level"):
         play.run(args)
     elif args.cmd == "status":
