@@ -80,6 +80,33 @@ async def test_practice_empty_quotes_at_a_trainer_survives(mud, names, found, wo
         pytest.skip("no trainer with a session to spare was reached; the check didn't run")
 
 
+async def test_at_room_quit_leaves_no_ghost(mud, names, found):
+    """act_wiz.cpp do_at put the immortal back in their room after ``at <room> quit`` had extracted them, so the room
+    kept a pointer to a freed char and the next update that walked it read freed memory (abraidotti/xania#18,
+    ``heap-use-after-free`` in aggr_update on a Debug build). Fixed upstream in mattgodbolt/xania#323."""
+    d = await Director.create(mud)
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile())
+    await d.goto(3001)
+    await d.bring(bot.name)
+    try:
+        await d.bot.do("at 3054 quit", timeout=5)
+    except Exception:  # noqa: BLE001 - quitting closes the immortal's connection
+        pass
+    await d.bot.close()
+    crashed = False
+    for _ in range(3):  # each look walks 3001's people while aggr_update keeps running
+        if await _crashes_after(mud, bot, "look"):
+            crashed = True
+            break
+    if crashed:
+        report = await _regressed(mud, found, "python -m pytest scenarios/test_live_fixed.py -k at_room_quit",
+                                  "An immortal in 3001 with a player typed 'at 3054 quit', then the player looked "
+                                  "(a regression check for xania#323).")
+        pytest.fail(f"'at <room> quit' crashes xania again (mattgodbolt/xania#323 regressed):\n{report}")
+    await bot.close()
+
+
 async def test_cast_empty_quotes_survives(mud, names, found):
     """magic.cpp do_cast -> lookup.cpp skill_lookup: ``cast ''`` anywhere, like practice ''. Fixed upstream in
     mattgodbolt/xania#310."""
