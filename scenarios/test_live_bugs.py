@@ -81,3 +81,29 @@ async def test_dark_vision_does_nothing_an_aggressive_bat_ignores_a_lightless_pl
     assert not unlit, (f"{unlit} attacked a player without a light in a dark room: dark vision seems to work now "
                        "(abraidotti/xania#10 option B or C), flip or retire this test")
     assert lit, "no bat attacked even with a lit lantern in 15 s, so the stage is wrong and the check proved nothing"
+
+
+async def test_permit_empty_name_crashes_debug_builds(mud):
+    """act_wiz.cpp do_permit tests ``args.empty()``, then reads ``player[0]`` of the first argument; ``permit ''``
+    makes that an empty view, so debug builds abort (draft fork issue, found 2026-12-10 by sweeping Builder's
+    string_view detector over every function; the same mistake as cast '' in mattgodbolt/xania#310). Immortal-only
+    (level L2). Passes while the bug is there; once a fix lands it fails: move it to test_live_fixed.py."""
+    d = await Director.create(mud)
+    r = await d.do("permit", expect=r"Permit whom\?")  # control: no argument at all is handled
+    assert "Permit whom?" in r
+    try:
+        await d.do("permit ''", expect=None, timeout=4)
+    except Exception:  # noqa: BLE001 - the connection hangs or closes as xania dies
+        pass
+    for _ in range(40):
+        if not mud.alive():
+            break
+        await asyncio.sleep(0.25)
+    crashed = not mud.alive()
+    if crashed:
+        report = mud.crash_report()
+        await mud.restart()
+        assert "do_permit" in report, f"xania died, but not in do_permit:\n{report}"
+    else:
+        await d.close()
+    assert crashed, "permit '' no longer crashes xania: the bug looks fixed, so move this check to test_live_fixed.py"
