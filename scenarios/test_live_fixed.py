@@ -378,22 +378,29 @@ async def test_bat_race_mobs_no_longer_list_dark_vision(mud):
 async def test_quits_survive_a_tick_landing_in_the_same_pulse():
     """mattgodbolt/xania#309: a quitting char stays in char_list until the end of the pulse but kept its ``desc``,
     which the game loop had already freed; on the 1 pulse in 120 that's a tick, char_update followed it (ASan:
-    heap-use-after-free in get_trust). Six bots create characters and quit in a loop for 3 minutes (Sim's churn
-    trial, which runs its own test MUD): before the fix it crashed after about 42 quits on average, so 3 minutes
-    (100+ quits) catches it nearly every run. A probability, not a certainty: regress shows how reliable it is."""
+    heap-use-after-free in get_trust). Twelve bots create characters and quit in a loop for 4 minutes (Sim's churn
+    trial, which runs its own test MUD). A probability, not a certainty: with 6 bots for 3 minutes, regress saw it
+    crash 2 runs out of 3 before the fix (after about a minute), so twice the quits for a little longer should miss
+    about one run in 20, if crashes scale with quits; regress shows whether they do."""
     from xania_sim.trials.churn import churn
 
-    rep = await churn(bots=6, minutes=3, port=9101)  # its own MUD: 9100 may be the mud fixture's
+    rep = await churn(bots=12, minutes=4, port=9102)  # its own fresh MUD, as in test_live_activities (9101: server test)
     assert not rep.crashed, f"a quit crashed xania after {rep.quits} quits (mattgodbolt/xania#309 regressed?):\n" \
                             f"{rep.report[-1500:]}"
-    assert rep.quits >= 60, f"only {rep.quits} quits in 3 minutes: too few to have met a tick ({rep.errors[:3]})"
+    assert rep.quits >= 150, f"only {rep.quits} quits in 4 minutes: too few to have met a tick ({rep.errors[:3]})"
+
+
+DRACONIAN_ATTACK = r"^The draconian warrior's (?!tail)|^You (?:dodge|parry|block) the draconian warrior's"
+TAIL = r"draconian warrior's tail \w+ (?:you|your)\b|sweeps you off your feet"
+
 
 async def test_a_dragon_race_mob_attacks_with_its_tail(mud, names):
     """mattgodbolt/xania#322: mob_hit's Tail move (one of nine special moves a round) did nothing, as in ROM 2.4b6;
     now a mob with the Tail flag and a tail lashes at whoever it's fighting. A draconian warrior (13011, dragon race,
-    Tail flag), raised to 30,000 hp, fights a level-36 bot for 4 minutes (the PR saw about 15 tail attacks in 5
-    minutes at this level, so none at all in 4 is very unlikely). Lines like "Your slash hits the draconian
-    warrior's tail" are #317's hit location, not the attack: only the tail's own damage and sweep lines count."""
+    Tail flag), raised to 30,000 hp, fights a level-36 bot until its tail attacks, for at most 150 s (probes saw
+    3 tail attacks a minute at this level, so none in 150 s is very unlikely), and stops within a minute if the
+    fight stalls. Lines like "Your slash hits the draconian warrior's tail" are #317's hit location, not the
+    attack: only the tail's own damage and sweep lines count."""
     from xania_sim.trials import bout
 
     bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
@@ -402,21 +409,28 @@ async def test_a_dragon_race_mob_attacks_with_its_tail(mud, names):
     try:
         await bout.stage(d, bot, 36)
         await bout.load_mob(d, 13011, "draconian")
-        seen = await bout.brawl(d, bot, "draconian", seconds=240)
+        seen = await bout.brawl(d, bot, "draconian", seconds=150, done=lambda text, secs: bool(
+            bout.count(text, TAIL) or (secs > 60 and bout.count(text, DRACONIAN_ATTACK) < 10)))
     finally:
         await d.close()
         await bot.quit()
-    rounds = bout.count(seen, r"^The draconian warrior's (?!tail)|^You (?:dodge|parry|block) the draconian warrior's")
-    tail = bout.count(seen, r"draconian warrior's tail \w+ (?:you|your)\b|sweeps you off your feet")
-    assert rounds >= 20, f"too little fighting to judge ({rounds} attack lines from the draconian)"
+    rounds = bout.count(seen, DRACONIAN_ATTACK)
+    tail = bout.count(seen, TAIL)
+    assert tail or rounds >= 20, f"too little fighting to judge ({rounds} attack lines from the draconian)"
     assert tail > 0, f"no tail attack in {rounds} attack lines: the Tail move does nothing again (#322 regressed)"
+
+
+HEADBUTT_LANDED = r"^Your headbutt \w+ the Minotaur High Lord"
+HEADBUTT_BLINDED = r"^The Minotaur High Lord is blinded by the blood"
 
 
 async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names):
     """mattgodbolt/xania#315: a landed headbutt blinded every victim who could see, whatever the roll (`||` for
     `&&`): 56 of 56 in the PR's live run. Now only a level-adjusted roll under 5 does: about 4% at equal levels. A
     level-50 minotaur bot headbutts a freshly loaded level-50 minotaur (13017) to open each fight (headbutt refuses
-    once a fight has started), 30 times; the landed ones are counted, and the ones that blinded."""
+    once a fight has started), up to 30 times. It stops as soon as it's decided: failing at the 5th blinding (5
+    or more of 15 at 4% is about 1 run in 5,000), passing at 15 landed, or failing once 10 tries have landed
+    fewer than 3."""
     from xania_sim.trials import bout
 
     bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
@@ -425,24 +439,26 @@ async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names)
     seen = []
     try:
         await bout.stage(d, bot, 50, {"headbutt": 100})
-        for _ in range(30):
+        for tries in range(1, 31):
             await bout.load_mob(d, 13017, "minotaur", hp=0)
             r = await bot.do("headbutt minotaur", expect=r"headbutt|aren't here|still fighting|not a good idea")
             await asyncio.sleep(3)  # the headbutt's lag; its lines may come a round later
             seen += [r.text, (await bot.listen(timeout=2)).text]
-            await d.goto(bout.ARENA)
-            await d.peace()
-            await d.do("purge minotaur", expect=r"Ok\.|\n")
+            text = "\n".join(seen)
+            landed, blinded = bout.count(text, HEADBUTT_LANDED), bout.count(text, HEADBUTT_BLINDED)
+            await bout.clear(d, "minotaur")
             await d.restore(bot.name)
-            await d.goto(3001)
+            if blinded >= 5 or landed >= 15 or (tries >= 10 and landed < 3):
+                break
     finally:
         await d.close()
         await bot.quit()
     # Counted over everything seen: a reply's lines can arrive with the next command's, and the mob headbutts too.
     text = "\n".join(seen)
-    landed = bout.count(text, r"^Your headbutt \w+ the Minotaur High Lord")
-    blinded = bout.count(text, r"^The Minotaur High Lord is blinded by the blood")
+    landed, blinded = bout.count(text, HEADBUTT_LANDED), bout.count(text, HEADBUTT_BLINDED)
     refused = bout.count(text, r"still fighting")
-    assert landed >= 10, f"only {landed} of 30 headbutts landed ({refused} refused: already fighting): too few"
-    assert blinded <= landed // 3, f"{blinded} of {landed} landed headbutts blinded an equal-level victim (about 4% " \
-                                   "expected): the blind roll is ignored again (#315 regressed)"
+    deaths = text.count(bout.KILLED)
+    assert landed >= 10 or blinded >= 5, (f"only {landed} of {tries} headbutts landed ({refused} refused: already "
+                                          f"fighting; the bot died {deaths} times): too few to judge")
+    assert blinded < 5, (f"{blinded} of {landed} landed headbutts blinded an equal-level victim (about 4% "
+                         "expected): the blind roll is ignored again (#315 regressed)")
