@@ -80,6 +80,84 @@ async def test_practice_empty_quotes_at_a_trainer_survives(mud, names, found, wo
         pytest.skip("no trainer with a session to spare was reached; the check didn't run")
 
 
+async def test_empty_reply_at_each_lobby_prompt_survives(mud, names, found):
+    """MudImpl.cpp nanny read ``argument[0]`` of an empty reply at five lobby prompts (abraidotti/xania#3), aborting
+    debug builds. Fixed upstream in mattgodbolt/xania#308: an empty reply asks again. One connection per prompt,
+    as the lobby trial does (``python -m xania_sim lobby``); the MUD restarts after any crash."""
+    from xania_sim.core.telnet import Connection
+    from xania_sim.trials.lobby import PASSWORD, PROMPTS, _press_enter, to_prompt
+
+    died: list[str] = []
+    for target, (state, line) in PROMPTS.items():
+        name = names()
+        first = conn = None
+        try:
+            if target == "break_connect":  # the character has to be playing already
+                first = Bot(name, PASSWORD, host=mud.host, port=mud.port)
+                await first.enter(Profile())
+            conn = await Connection.open(mud.host, mud.port)
+            await to_prompt(conn, target, name)
+            alive, _ = await _press_enter(mud, conn)
+        finally:
+            for c in (conn, first):
+                if c is not None:
+                    try:
+                        await asyncio.wait_for(c.close(), timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+        if not alive:
+            died.append(f"{state} (MudImpl.cpp:{line})")
+            await _regressed(mud, found, "python -m pytest scenarios/test_live_fixed.py -k empty_reply_at_each_lobby",
+                             f"An empty reply at the {state} lobby prompt (a regression check for xania#308).")
+    if died:
+        pytest.fail(f"an empty reply at a lobby prompt crashes xania again (mattgodbolt/xania#308 regressed): "
+                    f"{', '.join(died)}")
+
+
+async def _read_paged(bot, command: str) -> bool:
+    """Send ``command`` on the raw connection (Bot.do presses Return at a pager prompt by itself) and say whether
+    the pager stopped at "[Hit Return to continue]" before the next prompt."""
+    from xania_sim.core import parsers as P
+
+    await bot.conn.drain_output()
+    await bot.conn.send(command)
+    _, m = await bot.conn.expect(P.PROMPT, P.HIT_RETURN, timeout=10)
+    paged = m.re is P.HIT_RETURN
+    if paged:
+        await bot.conn.send("")
+        await bot.conn.expect(P.PROMPT, timeout=10)
+    return paged
+
+
+async def _post_note(bot, subject: str, lines: list[str]) -> None:
+    await bot.do("note clear")
+    await bot.do("note to all")
+    await bot.do(f"note subject {subject}")
+    for line in lines:
+        await bot.do(f"note + {line}".rstrip())
+    await bot.do("note post")
+
+
+async def test_pager_holds_back_nothing_but_trailing_blank_lines(mud, names):
+    """Descriptor.cpp's pager trimmed only the last trailing blank line, so text ending in several blank lines made
+    the reader press Return to see nothing (mattgodbolt/xania#225). Fixed upstream in mattgodbolt/xania#319. With
+    ``scroll 10`` (8 lines a page): a note of 8 lines then 3 blank ones must not page; a control note of 9 lines
+    must, which shows the page size is what this check assumes."""
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile())
+    await bot.do("scroll 10")
+    await _post_note(bot, "control", [f"control line {i}" for i in range(1, 10)])
+    await _post_note(bot, "blanks", [f"line {i}" for i in range(1, 9)] + ["", "", ""])
+    control_paged = await _read_paged(bot, "note read 0")
+    blanks_paged = await _read_paged(bot, "note read 1")
+    await bot.close()
+    if not control_paged:
+        pytest.fail("the 9-line control note didn't page with scroll 10, so this check can't tell anything")
+    if blanks_paged:
+        pytest.fail("a note ending in blank lines stops at the pager again, with nothing left to show "
+                    "(mattgodbolt/xania#319 regressed)")
+
+
 async def test_at_room_quit_leaves_no_ghost(mud, names, found):
     """act_wiz.cpp do_at put the immortal back in their room after ``at <room> quit`` had extracted them, so the room
     kept a pointer to a freed char and the next update that walked it read freed memory (abraidotti/xania#18,
