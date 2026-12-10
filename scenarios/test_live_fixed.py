@@ -357,3 +357,92 @@ async def test_a_vampiric_weapon_drains_at_level_20(mud, names):
     assert case.hits, "the bot landed no hits in 15 rounds"
     assert case.hp_gained > 0, f"no drain in {len(case.hits)} hits {case.hits}: vampiric does nothing at level 20 again"
     assert case.drink_messages > 0, "hit points were drained, but the wielder saw no \"drinks from\" message"
+
+async def test_bat_race_mobs_no_longer_list_dark_vision(mud):
+    """mattgodbolt/xania#318 removed AffectFlag::DarkVision, which nothing ever read (seeing in the dark is
+    infravision's job): the bat, cat, centipede and fox races lost it, and `stat` stopped listing it. A blue bat
+    (4150, race bat) is loaded next to the director and stat'd; before the change its affects included dark_vision.
+    Its other affects stay, so the stat line is still there to read."""
+    d = await Director.create(mud)
+    try:
+        await d.goto(3001)
+        r = await d.do("load mob 4150", expect=r"Ok\.|No mob")
+        assert "Ok." in r, r
+        r = await d.do("stat mob bat", expect=r"Affected by: .*")
+        await d.do("purge bat", expect=r"Ok\.|.*")
+    finally:
+        await d.close()
+    affects = re.search(r"Affected by: (.*)", r).group(1)
+    assert "dark_vision" not in affects, f"the dark_vision flag is back. Affected by: {affects}"
+
+async def test_quits_survive_a_tick_landing_in_the_same_pulse():
+    """mattgodbolt/xania#309: a quitting char stays in char_list until the end of the pulse but kept its ``desc``,
+    which the game loop had already freed; on the 1 pulse in 120 that's a tick, char_update followed it (ASan:
+    heap-use-after-free in get_trust). Six bots create characters and quit in a loop for 3 minutes (Sim's churn
+    trial, which runs its own test MUD): before the fix it crashed after about 42 quits on average, so 3 minutes
+    (100+ quits) catches it nearly every run. A probability, not a certainty: regress shows how reliable it is."""
+    from xania_sim.trials.churn import churn
+
+    rep = await churn(bots=6, minutes=3, port=9101)  # its own MUD: 9100 may be the mud fixture's
+    assert not rep.crashed, f"a quit crashed xania after {rep.quits} quits (mattgodbolt/xania#309 regressed?):\n" \
+                            f"{rep.report[-1500:]}"
+    assert rep.quits >= 60, f"only {rep.quits} quits in 3 minutes: too few to have met a tick ({rep.errors[:3]})"
+
+async def test_a_dragon_race_mob_attacks_with_its_tail(mud, names):
+    """mattgodbolt/xania#322: mob_hit's Tail move (one of nine special moves a round) did nothing, as in ROM 2.4b6;
+    now a mob with the Tail flag and a tail lashes at whoever it's fighting. A draconian warrior (13011, dragon race,
+    Tail flag), raised to 30,000 hp, fights a level-36 bot for 4 minutes (the PR saw about 15 tail attacks in 5
+    minutes at this level, so none at all in 4 is very unlikely). Lines like "Your slash hits the draconian
+    warrior's tail" are #317's hit location, not the attack: only the tail's own damage and sweep lines count."""
+    from xania_sim.trials import bout
+
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile())
+    d = await Director.create(mud)
+    try:
+        await bout.stage(d, bot, 36)
+        await bout.load_mob(d, 13011, "draconian")
+        seen = await bout.brawl(d, bot, "draconian", seconds=240)
+    finally:
+        await d.close()
+        await bot.quit()
+    rounds = bout.count(seen, r"^The draconian warrior's (?!tail)|^You (?:dodge|parry|block) the draconian warrior's")
+    tail = bout.count(seen, r"draconian warrior's tail \w+ (?:you|your)\b|sweeps you off your feet")
+    assert rounds >= 20, f"too little fighting to judge ({rounds} attack lines from the draconian)"
+    assert tail > 0, f"no tail attack in {rounds} attack lines: the Tail move does nothing again (#322 regressed)"
+
+
+async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names):
+    """mattgodbolt/xania#315: a landed headbutt blinded every victim who could see, whatever the roll (`||` for
+    `&&`): 56 of 56 in the PR's live run. Now only a level-adjusted roll under 5 does: about 4% at equal levels. A
+    level-50 minotaur bot headbutts a freshly loaded level-50 minotaur (13017) to open each fight (headbutt refuses
+    once a fight has started), 30 times; the landed ones are counted, and the ones that blinded."""
+    from xania_sim.trials import bout
+
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile(race="minotaur"))
+    d = await Director.create(mud)
+    seen = []
+    try:
+        await bout.stage(d, bot, 50, {"headbutt": 100})
+        for _ in range(30):
+            await bout.load_mob(d, 13017, "minotaur", hp=0)
+            r = await bot.do("headbutt minotaur", expect=r"headbutt|aren't here|still fighting|not a good idea")
+            await asyncio.sleep(3)  # the headbutt's lag; its lines may come a round later
+            seen += [r.text, (await bot.listen(timeout=2)).text]
+            await d.goto(bout.ARENA)
+            await d.peace()
+            await d.do("purge minotaur", expect=r"Ok\.|\n")
+            await d.restore(bot.name)
+            await d.goto(3001)
+    finally:
+        await d.close()
+        await bot.quit()
+    # Counted over everything seen: a reply's lines can arrive with the next command's, and the mob headbutts too.
+    text = "\n".join(seen)
+    landed = bout.count(text, r"^Your headbutt \w+ the Minotaur High Lord")
+    blinded = bout.count(text, r"^The Minotaur High Lord is blinded by the blood")
+    refused = bout.count(text, r"still fighting")
+    assert landed >= 10, f"only {landed} of 30 headbutts landed ({refused} refused: already fighting): too few"
+    assert blinded <= landed // 3, f"{blinded} of {landed} landed headbutts blinded an equal-level victim (about 4% " \
+                                   "expected): the blind roll is ignored again (#315 regressed)"
