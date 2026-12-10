@@ -381,7 +381,8 @@ async def test_quits_survive_a_tick_landing_in_the_same_pulse():
     heap-use-after-free in get_trust). Twelve bots create characters and quit in a loop for 4 minutes (Sim's churn
     trial, which runs its own test MUD). A probability, not a certainty: with 6 bots for 3 minutes, regress saw it
     crash 2 runs out of 3 before the fix (after about a minute), so twice the quits for a little longer should miss
-    about one run in 20, if crashes scale with quits; regress shows whether they do."""
+    about one run in 20, if crashes scale with quits; regress shows whether they do. It didn't: the old build crashed
+    in 1 of 2 runs (2026-12-10), so this is a manual crash check, not a proven regression check."""
     from xania_sim.trials.churn import churn
 
     rep = await churn(bots=12, minutes=4, port=9102)  # its own fresh MUD, as in test_live_activities (9101: server test)
@@ -422,6 +423,9 @@ async def test_a_dragon_race_mob_attacks_with_its_tail(mud, names):
 
 HEADBUTT_LANDED = r"^Your headbutt \w+ the Minotaur High Lord"
 HEADBUTT_BLINDED = r"^The Minotaur High Lord is blinded by the blood"
+# The bot's own answer to "headbutt": landed or missed, or refused. Anchored, so the mob's headbutt ("You dodge the
+# Minotaur High Lord's headbutt") doesn't count as the bot's reply.
+HEADBUTT_REPLY = r"^Your headbutt|aren't here|still fighting|not a good idea|Try standing"
 
 
 async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names):
@@ -430,7 +434,12 @@ async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names)
     level-50 minotaur bot headbutts a freshly loaded level-50 minotaur (13017) to open each fight (headbutt refuses
     once a fight has started), up to 30 times. It stops as soon as it's decided: failing at the 5th blinding (5
     or more of 15 at 4% is about 1 run in 5,000), passing at 15 landed, or failing once 10 tries have landed
-    fewer than 3."""
+    fewer than 3.
+
+    The mob is aggressive and, unblinded, out-fights the bot, so the bot gets 30,000 hit points (the blind roll
+    only looks at levels), each fight is cut short once the headbutt's lines are in (the blinding line comes with
+    them), and each try starts with the bot back in the arena, standing and restored. If the bot dies anyway,
+    that's a setup problem, not #315."""
     from xania_sim.trials import bout
 
     bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
@@ -439,15 +448,22 @@ async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names)
     seen = []
     try:
         await bout.stage(d, bot, 50, {"headbutt": 100})
+        await d.set_char(bot.name, "hp", bout.MOB_HP)  # so the mob can't kill it; hit points don't touch the roll
         for tries in range(1, 31):
+            await d.goto(bout.ARENA)
+            await d.bring(bot.name)  # back from wherever it is (a bash, a death's respawn)
+            await d.restore(bot.name)
+            await d.goto(3001)
+            await bot.do("stand", expect=r"stand|already|What\?")
             await bout.load_mob(d, 13017, "minotaur", hp=0)
-            r = await bot.do("headbutt minotaur", expect=r"headbutt|aren't here|still fighting|not a good idea")
-            await asyncio.sleep(3)  # the headbutt's lag; its lines may come a round later
-            seen += [r.text, (await bot.listen(timeout=2)).text]
+            r = await bot.do("headbutt minotaur", expect=HEADBUTT_REPLY)
+            this = [r.text, (await bot.listen(timeout=1)).text]  # a line or two may trail the reply's prompt
+            await bout.clear(d, "minotaur")
+            seen += this
+            if bout.KILLED in "\n".join(this):
+                pytest.fail(f"the bot was killed on try {tries}: the fights run too long (a setup problem, not #315)")
             text = "\n".join(seen)
             landed, blinded = bout.count(text, HEADBUTT_LANDED), bout.count(text, HEADBUTT_BLINDED)
-            await bout.clear(d, "minotaur")
-            await d.restore(bot.name)
             if blinded >= 5 or landed >= 15 or (tries >= 10 and landed < 3):
                 break
     finally:
@@ -456,9 +472,8 @@ async def test_a_landed_headbutt_rarely_blinds_an_equal_level_victim(mud, names)
     # Counted over everything seen: a reply's lines can arrive with the next command's, and the mob headbutts too.
     text = "\n".join(seen)
     landed, blinded = bout.count(text, HEADBUTT_LANDED), bout.count(text, HEADBUTT_BLINDED)
-    refused = bout.count(text, r"still fighting")
-    deaths = text.count(bout.KILLED)
+    refused = bout.count(text, r"still fighting|Try standing")
     assert landed >= 10 or blinded >= 5, (f"only {landed} of {tries} headbutts landed ({refused} refused: already "
-                                          f"fighting; the bot died {deaths} times): too few to judge")
+                                          "fighting, or not standing): too few to judge")
     assert blinded < 5, (f"{blinded} of {landed} landed headbutts blinded an equal-level victim (about 4% "
                          "expected): the blind roll is ignored again (#315 regressed)")
