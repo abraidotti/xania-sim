@@ -313,3 +313,47 @@ async def test_harm_deals_harm_damage_like_the_rest_of_its_group(mud, names):
         f"harm hurts a Magic-immune mob again: it deals Fire damage (mattgodbolt/xania#312 regressed). {seen}")
     assert seen["bat", "harm"] != "unaffected", seen
     assert seen["bat", "harm"] not in FIRE_VERBS, seen
+
+
+async def test_dragon_race_mobs_have_a_tail(mud):
+    """mattgodbolt/xania#317: the dragon race had wings and scales but no tail, so dragon-race mobs (and players)
+    had no tail to be hit on or, later, to attack with (#258). A draconian warrior (13011, race dragon) is loaded
+    next to the director; `stat mob` lists its body parts (act_wiz.cpp do_mstat's "Parts:" line)."""
+    d = await Director.create(mud)
+    try:
+        await d.goto(3001)
+        r = await d.do("load mob 13011", expect=r"Ok\.|No mob")
+        assert "Ok." in r, r
+        r = await d.do("stat mob draconian", expect=r"Parts: .*")
+        await d.do("purge draconian", expect=r"Ok\.|.*")
+    finally:
+        await d.close()
+    parts = re.search(r"Parts: (.*)", r).group(1)
+    assert "wings" in parts and "scales" in parts, f"not a dragon-race mob? Parts: {parts}"
+    assert "tail" in parts, f"the dragon race has no tail again. Parts: {parts}"
+
+async def test_a_vampiric_weapon_drains_at_level_20(mud, names):
+    """mattgodbolt/xania#311: vampiric drain was (damage / 100) * 10, so below about level 65 (hits under 100) it
+    drained nothing: 0 in 98 hits with the black demon blade at level 20. Now 5% of each hit, rounded, with a
+    "$p drinks from $N." message. Uses the weapon trial's own setup (a knight with the blade against a beggar with
+    30,000 hp, the bot's max hp raised so a drain is never capped) and accounting (hp change + damage taken)."""
+    from xania_sim.core import world as W
+    from xania_sim.trials import weapon
+
+    world = W.load()
+    obj = world.objects[4100]
+    case = weapon.Case(4100, 20, obj.short_descr)
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile(cls="knight", alignment=weapon.alignment_for(obj)))
+    d = await Director.create(mud)
+    try:
+        await weapon._setup(d, bot, world, case, "knight")
+        await weapon._fight(bot, case, 15)
+    finally:
+        await d.goto(weapon.ARENA)
+        await d.peace()
+        await d.close()
+        await bot.quit()
+    assert case.hits, "the bot landed no hits in 15 rounds"
+    assert case.hp_gained > 0, f"no drain in {len(case.hits)} hits {case.hits}: vampiric does nothing at level 20 again"
+    assert case.drink_messages > 0, "hit points were drained, but the wielder saw no \"drinks from\" message"
