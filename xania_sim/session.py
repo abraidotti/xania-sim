@@ -60,6 +60,8 @@ _LOBBY = [
     ("ansi", r"Does your terminal support ANSI colour.*\? ?$"),
     ("break_connect", r"Do you wish to connect anyway \(Y/N\)\? ?$"),
     ("continue", r"\[Hit [Rr]eturn to continue\]\n?$"),
+    # taking over a link-dead character skips the MOTD (MudImpl.cpp check_reconnect)
+    ("reconnected", r"^Reconnecting\.\n"),
 ]
 _FAILURES = (r"(Illegal name, try another|Wrong password|You are denied access|The game is wizlocked|"
              r"The game is newlocked|Your site has been banned|Your character could not be created|"
@@ -83,6 +85,7 @@ class Bot:
         self.conn: Connection | None = None
         self.prompt: P.Prompt | None = None
         self.created = False
+        self.reconnected = False  # the last enter() took over a link-dead character
         # callables (text, prompt) told about every chunk of output read while playing, e.g. events.Recorder.feed
         self.observers: list = []
 
@@ -90,6 +93,7 @@ class Bot:
     async def enter(self, profile: Profile | None = None, timeout: float = 15) -> Response:
         """Connect, create or log in, and set the bot prompt. Raises LoginError if the MUD refuses."""
         self.conn = await Connection.open(self.host, self.port, self.transcript)
+        self.reconnected = False
         answers = {"name": self.name, "password": self.password, "customize": "n", "ansi": "n",
                    "break_connect": "y", "continue": ""}
         if profile:
@@ -109,6 +113,9 @@ class Bot:
                     raise LoginError(f"{self.name} doesn't exist (pass a Profile to create it)")
                 self.created = True
                 await self.conn.send("y")
+            elif step == "reconnected":
+                self.reconnected = True
+                break
             elif step == "continue":
                 # the MOTD's "[Hit return to continue]" (immortals see the IMOTD first, then the MOTD)
                 await self.conn.send("")

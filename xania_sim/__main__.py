@@ -54,6 +54,13 @@ def main() -> None:
     cu.add_argument("--minutes", type=float, default=15)
     cu.add_argument("--port", type=int, default=9100)
     cu.add_argument("--no-record", action="store_true", help="don't record a crash in the lore database")
+    pe = sub.add_parser("persist", help="save/load round trips on a test MUD: does a character come back intact?")
+    pe.add_argument("--trip", default="all", help="quit, restart, crash, linkdead, double, all, or a comma list")
+    pe.add_argument("--port", type=int, default=9130)
+    pe.add_argument("--linkdead-wait", type=float, default=70, help="seconds link-dead before reconnecting")
+    pe.add_argument("--autosave-minutes", type=float, default=0,
+                    help="crash trip: first watch autosaves for this long (the code says every 15 minutes)")
+    pe.add_argument("--no-record", action="store_true", help="don't record findings in the lore database")
     sub.add_parser("report", help="print the latest runs and findings")
     co = sub.add_parser("companions", help="a roster of bots living on your MUD (see roster.example.toml)")
     co.add_argument("--roster", default="roster.toml")
@@ -102,6 +109,14 @@ def main() -> None:
             print(chr(10).join(r.report.splitlines()[:30]))
         else:
             print("no crash")
+    elif args.cmd == "persist":
+        from .persist import TRIPS, format_report, persist
+
+        trips = TRIPS if args.trip == "all" else tuple(t.strip() for t in args.trip.split(","))
+        if bad := [t for t in trips if t not in TRIPS]:
+            ap.error(f"unknown trip {bad[0]!r}: choose from {', '.join(TRIPS)} or all")
+        print(format_report(asyncio.run(persist(trips, args.port, not args.no_record, args.linkdead_wait,
+                                                args.autosave_minutes))))
     elif args.cmd in ("companion", "level"):
         play.run(args)
     elif args.cmd == "status":
