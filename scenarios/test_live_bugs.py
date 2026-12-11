@@ -7,6 +7,7 @@ import re
 
 from xania_sim.core.director import Director
 from xania_sim.core.session import Bot, Profile
+from xania_sim.core.telnet import Connection
 
 
 async def test_bots_turn_autoloot_off(new_bot):
@@ -140,3 +141,61 @@ async def test_permit_empty_name_crashes_debug_builds(mud):
     else:
         await d.close()
     assert crashed, "permit '' no longer crashes xania: the bug looks fixed, so move this check to test_live_fixed.py"
+
+async def test_reboot_sends_a_reconnected_player_to_the_login_screen(mud, names):
+    """After a reconnect, xania never tells doorman the player is logged in (abraidotti/xania#30, upstream
+    mattgodbolt/xania#178). Doorman logs a player back in after a reboot only if xania sent PACKET_AUTHORIZED for
+    their connection, and only the MOTD step of the lobby sends it; check_reconnect (taking over a link-dead
+    character, or answering Y to "connect anyway") skips the MOTD. A controlled pair in one reboot:
+
+    - the control logs in normally; after the reboot doorman sends xania "Incoming reconnection ... for <name>";
+    - the other player logs in, drops the link, and logs in again on a new connection ("Reconnecting."); after the
+      reboot doorman sends a plain "Incoming connection", and the player sees the login screen.
+
+    The director reboots xania (doorman and every connection stay up) and the test MUD starts it again
+    (TestMud.relaunch_xania). The control logging back in shows the stage works, so the other player not being
+    logged in means "doorman didn't know", not "nobody gets logged back in". Once fixed, the second player is logged
+    back in too: move this check to test_live_fixed.py and flip it."""
+    d = await Director.create(mud)
+    control = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    back = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    again = None
+    try:
+        await control.enter(Profile())
+        await back.enter(Profile())
+        await d.advance(back.name, 2)  # a level 1 character isn't saved, and logging in again needs its file
+        r = await back.do("save", expect=r"To Save is wisdom|must be at least")
+        assert "To Save is wisdom" in r.text, f"{back.name} couldn't save:\n{r.text}"
+        await back.close()  # link-dead
+
+        again = await Connection.open(mud.host, mud.port)
+        await again.expect(r"State thy name and enter the realm of Xania: ?$")
+        await again.send(back.name)
+        await again.expect(r"Password: ?$")
+        await again.send(back.password)
+        # "Reconnecting." takes over the link-dead character; if doorman hasn't closed the old link yet, xania asks
+        # first, and Y goes through check_reconnect too.
+        _, m = await again.expect(r"Reconnecting\.|Do you wish to connect anyway \(Y/N\)\? ?$")
+        if m.group(0) != "Reconnecting.":
+            await again.send("y")
+            await again.expect(r"Reconnecting\.")
+
+        await d.bot.conn.send("reboot")  # xania exits; doorman keeps every connection and waits for it
+        await mud.relaunch_xania()
+        log = ""
+        for _ in range(20):  # doorman sends every channel together once xania has booted
+            log = mud.log("xania")
+            if f"for {control.name}." in log:
+                break
+            await asyncio.sleep(0.5)
+    finally:
+        for conn in (again, control.conn, back.conn, d.bot.conn):
+            if conn:
+                await conn.close()
+    connects = "\n".join(ln for ln in log.splitlines() if "Incoming" in ln)
+    assert "Incoming reconnection on channel" in log and f"for {control.name}." in log, (
+        f"the control {control.name} wasn't logged back in after the reboot, so the stage is wrong and the check "
+        f"proved nothing:\n{connects}")
+    assert f"for {back.name}." not in log, (
+        f"{back.name}, who had reconnected, was logged back in after the reboot: mattgodbolt/xania#178 looks fixed, "
+        f"so move this check to test_live_fixed.py and flip it\n{connects}")
