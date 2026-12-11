@@ -16,6 +16,39 @@ async def test_bots_turn_autoloot_off(new_bot):
     await bot.set_autoloot(False)
 
 
+async def _who_line(bot: Bot, title: str) -> str:
+    """Set ``title`` and return the bot's own line from ``who``: the name and title as act_info.cpp who_line_for
+    joins them (``{name}{title}``, so the space before a title is whatever Char::set_title stored)."""
+    r = await bot.do(f"title {title}", expect=r"^Ok\.")
+    assert "Ok." in r.text, f"`title {title}` wasn't accepted:\n{r.text}"
+    r = await bot.do("who", expect=r"[Pp]layers? found")
+    line = next((ln for ln in r.text.splitlines() if re.search(rf"\] {bot.name}\b", ln, re.I)), "")
+    assert line, f"the bot's own line isn't in `who`:\n{r.text}"
+    return line[line.lower().index(bot.name.lower()):].rstrip()
+
+
+async def test_title_abuts_every_punctuation_mark(mud, names):
+    """Char::set_title (Char.cpp) puts a space between name and title unless the title starts with ``ispunct``, which
+    is true for every printable non-alphanumeric character, so ``title (alt)`` shows as ``Name(alt)``
+    (mattgodbolt/xania#174, since b70d655 in 2020; ROM only abutted ``. , ! ?``). Controls that hold either way: a
+    title starting with a letter gets its space, and one starting with a comma abuts.
+
+    Once fixed, the bracket line fails here: move this to test_live_fixed.py and flip it."""
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile())
+    try:
+        name = bot.name.capitalize()
+        assert await _who_line(bot, "the tester") == f"{name} the tester", "a plain title lost its space"
+        assert await _who_line(bot, ", the tester") == f"{name}, the tester", "a comma title no longer abuts"
+        bracket = await _who_line(bot, "(sim alt)")
+    finally:
+        await bot.quit()
+    if bracket == f"{name} (sim alt)":
+        pytest.fail("looks fixed: a title starting with '(' gets its space (mattgodbolt/xania#174); "
+                    "move me to test_live_fixed.py and flip me")
+    assert bracket == f"{name}(sim alt)", f"unexpected who line for title '(sim alt)': {bracket!r}"
+
+
 async def _fighting(d: Director, name: str) -> str:
     """Who ``name`` is fighting, from act_wiz.cpp do_mstat's "Fighting: <name>" line ("" for nobody)."""
     r = await d.do(f"stat mob {name}", expect=r"Fighting: .*")
