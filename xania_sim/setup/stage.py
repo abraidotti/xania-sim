@@ -134,7 +134,10 @@ async def stage(mud, director: Director, bot: Bot, level: int, kit: K.Kit | str,
     await _apply_loadout(director, name, loadout, rep)
     for field_, value in (("practice", practice), ("train", train), ("gold", gold)):
         if value is not None:
-            await director.set_char(name, field_, value)
+            try:
+                await director.set_char(name, field_, value)
+            except DirectorError as e:  # reported, not raised: only the basics raise
+                rep.notes.append(str(e))
     await _apply_kit(director, bot, kit, rep)
     await director.restore(name)
     await _check(bot, kit, loadout, rep)

@@ -105,6 +105,9 @@ class Connection:
         if not data:
             self.closed = True
             raise Closed("the MUD closed the connection")
+        self._take(data)
+
+    def _take(self, data: bytes) -> None:
         text, replies = strip_telnet(data, self._pending)
         for r in replies:
             self._writer.write(r)
@@ -127,6 +130,26 @@ class Connection:
                 await self._fill(deadline)
             except asyncio.TimeoutError:
                 raise Timeout(regexes, self._buffer) from None
+
+    @property
+    def buffered(self) -> str:
+        """Output received but not yet consumed by ``expect``."""
+        return self._buffer
+
+    async def take_available(self) -> str:
+        """Take in whatever has already reached the connection, without waiting for more, and return the unconsumed
+        output (nothing is consumed). Output still on its way, or not yet handed over by the event loop, isn't seen."""
+        while not self.closed:
+            try:
+                async with asyncio.timeout(0):  # a read with data waiting returns before the timeout can fire
+                    data = await self._reader.read(4096)
+            except TimeoutError:
+                break
+            if not data:
+                self.closed = True
+                break
+            self._take(data)
+        return self._buffer
 
     async def drain_output(self, quiet: float = 0.3) -> str:
         """Everything that arrives until the connection has been quiet for ``quiet`` seconds."""
