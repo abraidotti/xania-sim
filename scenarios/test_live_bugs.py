@@ -52,22 +52,6 @@ async def test_title_abuts_every_punctuation_mark(mud, names):
     assert bracket == f"{name}(sim alt)", f"unexpected who line for title '(sim alt)': {bracket!r}"
 
 
-async def _fighting(d: Director, name: str, at: int | None = None) -> str:
-    """Who ``name`` is fighting, from act_wiz.cpp do_mstat's "Fighting: <name>" line ("" for nobody). With ``at``,
-    the lookup starts in that room (get_char_world tries the room first)."""
-    r = await d.do(f"{f'at {at} ' if at else ''}stat mob {name}", expect=r"Fighting: .*")
-    m = re.search(r"Fighting: (.*)", r)
-    return "" if m is None or m.group(1).strip() == "(none)" else m.group(1).strip()
-
-
-async def _attacked_within(d: Director, name: str, seconds: int, at: int | None = None) -> str:
-    for _ in range(seconds):
-        if who := await _fighting(d, name, at):
-            return who
-        await asyncio.sleep(1)
-    return ""
-
-
 async def test_dark_vision_does_nothing_an_aggressive_bat_ignores_a_lightless_player(mud, names):
     """AffectFlag::DarkVision is never read (abraidotti/xania#10, upstream mattgodbolt/xania#246). Moria's bats get it
     from their race and have no infravision, so in a dark room Char::can_see fails for them and aggr_update (which
@@ -95,22 +79,22 @@ async def test_dark_vision_does_nothing_an_aggressive_bat_ignores_a_lightless_pl
         assert "You stop using" in r.text, f"the bot couldn't put its light away:\n{r.text}"
         # Staged from afar: the director's own banner would light the tunnel while the bot arrived.
         await d.goto(3001)
-        await d.do("at 4155 load mob 4150", expect=r"Ok\.|No mob")
-        await d.do(f"transfer {bot.name} 4155", expect=re.compile(r"^Ok\.$|They aren't here|No such location", re.M))
+        await d.load_mob(4150, "bat", at=4155)
+        await d.transfer(bot.name, 4155)
 
         look = await bot.do("look", expect=r"pitch black|\[Exits:")
         assert "It is pitch black" in look.text, f"room 4155 wasn't dark for the bot, the check can't run:\n{look.text}"
-        unlit = await _attacked_within(d, bot.name, 15)
+        unlit = await d.wait_for(lambda: d.fighting(bot.name), 15)
 
         if not unlit:  # the control: same bot, same bats, with a light
             r = await bot.do("wear banner", expect=r"You light|You hold|You can't|You do not have")
             assert "You light" in r.text, f"the bot couldn't light its banner again:\n{r.text}"
-            lit = await _attacked_within(d, bot.name, 15)
+            lit = await d.wait_for(lambda: d.fighting(bot.name), 15)
         else:
             lit = ""
     finally:
         try:
-            await d.do("at 4155 peace", expect=r"Ok\.")
+            await d.peace(at=4155)
             await d.restore(bot.name)
         finally:
             await d.close()
@@ -225,41 +209,33 @@ async def test_spec_guard_makes_frankenstein_attack_his_own_servant(mud, names):
     sides = []
     try:
         await d.advance(bot.name, 91)
-        # survives Igor and the doctor together; do_mset is silent when it works
-        await d.do(f"set char {bot.name} hp 30000", expect=None)
+        await d.set_char(bot.name, "hp", 30000)  # survives Igor and the doctor together
         await d.goto(3001)  # the director stays out of the Lab
-        await d.do(f"transfer {bot.name} 18103", expect=re.compile(r"^Ok\.$|They aren't here|No such location", re.M))
+        await d.transfer(bot.name, 18103)
         # "at 18103": get_char_world looks in the room first, so these find the Lab's Igor, not Igor the weaponsmith
-        for mob in ("igor", "frankenstein"):  # do_mstat's "Room: <vnum>": both where their resets put them
-            r = await d.do(f"at 18103 stat mob {mob}", expect=r"Room: \d+|They aren't here")
-            assert re.search(r"Room: 18103\b", r), f"{mob} isn't in the Lab (18103), so the check can't run:\n{r}"
+        for mob in ("igor", "frankenstein"):  # both where their resets put them
+            s = await d.stat(mob, at=18103)
+            assert s and s.room == 18103, f"{mob} isn't in the Lab (18103), so the check can't run: {s}"
         # Igor hides (his file's affects HPQVX include hide), so a player without detect hidden can't target him:
         # he drops it here (do_visible), which changes nothing spec_guard or check_assist look at.
-        await d.do("at 18103 force igor visible", expect=r"Ok\.|They aren't")
+        await d.force("igor", "visible", at=18103)
         for _ in range(8):
             await d.restore(bot.name)
-            await d.do("at 18103 restore igor", expect=r"Ok\.|They aren't")
-            # Read everything up to now (advance's level-ups page, and a pending pager would swallow the next
-            # command): a say, and wait for its echo.
-            await bot.do("say ready", expect=r"You say 'ready'", timeout=20)
-            r = await bot.do("kill igor", expect=None)
-            if not await _attacked_within(d, "igor", 3, at=18103):
-                more = [(await bot.listen(1)).text for _ in range(3)]
-                pytest.fail("the bot's attack on Igor didn't start a fight, so the check can't run:\n"
-                            + r.text + "\n".join(more))
-            side = await _attacked_within(d, "frankenstein", 12, at=18103)
+            await d.restore("igor", at=18103)
+            await d.start_fight(bot, "igor", at=18103)  # syncs first: advance's level-ups may still be paging
+            side = await d.wait_for(lambda: d.fighting("frankenstein", at=18103), 12)
             if not side:
-                stats = [await d.do(f"at 18103 stat mob {m}", expect=r"Fighting: .*") for m in ("igor", "frankenstein")]
-                pos = [ln for st in stats for ln in st.splitlines() if re.search(r"Position|Fighting|^Hp:", ln)]
+                stats = [await d.stat(m, at=18103) for m in ("igor", "frankenstein")]
                 pytest.fail("Doctor Frankenstein joined no fight within 12 s, so the stage is wrong and proved "
-                            f"nothing\nkill: {r.text}\n" + "\n".join(pos))
+                            "nothing:\n" + "\n".join(f"{s.name}: {s.position}, hp {s.hp}/{s.max_hp}, fighting "
+                                                     f"{s.fighting or 'nobody'}" for s in stats if s))
             sides.append(side)
-            await d.do("at 18103 peace", expect=r"Ok\.")
+            await d.peace(at=18103)
             if "igor" in side.lower():
                 break
     finally:
         try:
-            await d.do("at 18103 peace", expect=r"Ok\.")
+            await d.peace(at=18103)
             await d.restore(bot.name)
         finally:
             await d.close()
@@ -272,25 +248,9 @@ async def test_spec_guard_makes_frankenstein_attack_his_own_servant(mud, names):
 
 async def _guards_target(d: Director, room: int, seconds: int) -> str:
     """Who the first two cityguards in ``room`` fight within ``seconds`` ("" if neither joins a fight)."""
-    for _ in range(seconds):
-        for n in (1, 2):
-            r = await d.do(f"at {room} stat mob {n}.cityguard", expect=r"Fighting: .*|They aren't here")
-            m = re.search(r"Fighting: (.*)", r)
-            if m and m.group(1).strip() != "(none)":
-                return m.group(1).strip()
-        await asyncio.sleep(1)
-    return ""
-
-
-async def _start_fight(d: Director, bot: Bot, room: int, mob: str) -> None:
-    """``bot`` attacks ``mob`` in ``room``; fails the test if no fight starts."""
-    await bot.do("say ready", expect=r"You say 'ready'", timeout=20)  # read everything first (see the skill)
-    r = await bot.do(f"kill {mob}", expect=None)
-    for _ in range(3):
-        if (await _fighting(d, mob, at=room)):
-            return
-        await asyncio.sleep(1)
-    pytest.fail(f"{bot.name}'s attack on {mob} didn't start a fight, so the check can't run:\n{r.text}")
+    async def either():
+        return await d.fighting("1.cityguard", at=room) or await d.fighting("2.cityguard", at=room)
+    return await d.wait_for(either, seconds)
 
 
 async def test_spec_guard_attacks_a_neutral_player_but_not_a_good_one_for_the_same_fight(mud, names):
@@ -316,37 +276,34 @@ async def test_spec_guard_attacks_a_neutral_player_but_not_a_good_one_for_the_sa
     try:
         await d.goto(3001)  # the director stays out of the gate
         for bot in (good, neutral):
-            await d.do(f"set char {bot.name} hp 30000", expect=None)  # silent when it works
+            await d.set_char(bot.name, "hp", 30000)
             await d.restore(bot.name)
-        await d.do(f"transfer {good.name} {room}", expect=re.compile(r"^Ok\.$|They aren't here|No such location", re.M))
+        await d.transfer(good.name, room)
         for vnum, kw in ((10088, "resident"), (3061, "janitor")):
-            r = await d.do(f"at {room} load mob {vnum}", expect=r"Ok\.|No mob")
-            assert "Ok." in r, f"couldn't load mob {vnum}: {r}"
-            await d.do(f"at {room} set char {kw} hp 30000", expect=None)
-            await d.do(f"at {room} restore {kw}", expect=r"Ok\.|They aren't")
-        r = await d.do(f"at {room} stat mob 1.cityguard", expect=r"Room: \d+|They aren't here")
-        assert re.search(rf"Room: {room}\b", r), f"no cityguard at the East Gate, so the check can't run:\n{r}"
+            await d.load_mob(vnum, kw, at=room, hp=30000)
+        s = await d.stat("1.cityguard", at=room)
+        assert s and s.room == room, f"no cityguard at the East Gate, so the check can't run: {s}"
 
-        await _start_fight(d, good, room, "resident")
+        await d.start_fight(good, "resident", at=room)
         control = await _guards_target(d, room, 12)
-        await d.do(f"at {room} peace", expect=r"Ok\.")
+        await d.peace(at=room)
         await d.do(f"at {room} purge resident", expect=None)
         assert "resident" in control.lower(), (
             f"the cityguards didn't join against an evil resident (they fought {control or 'nobody'}), so the stage "
             "is wrong and the check proved nothing")
 
-        await _start_fight(d, good, room, "janitor")
+        await d.start_fight(good, "janitor", at=room)
         good_half = await _guards_target(d, room, 12)
-        await d.do(f"at {room} peace", expect=r"Ok\.")
+        await d.peace(at=room)
 
-        await d.do(f"transfer {good.name} 3001", expect=re.compile(r"^Ok\.$|They aren't here", re.M))
-        await d.do(f"transfer {neutral.name} {room}", expect=re.compile(r"^Ok\.$|They aren't here", re.M))
-        await d.do(f"at {room} restore janitor", expect=r"Ok\.|They aren't")
-        await _start_fight(d, neutral, room, "janitor")
+        await d.transfer(good.name, 3001)
+        await d.transfer(neutral.name, room)
+        await d.restore("janitor", at=room)
+        await d.start_fight(neutral, "janitor", at=room)
         neutral_half = await _guards_target(d, room, 12)
     finally:
         try:
-            await d.do(f"at {room} peace", expect=r"Ok\.")
+            await d.peace(at=room)
         finally:
             await d.close()
     await good.quit()

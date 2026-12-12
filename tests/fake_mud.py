@@ -22,12 +22,21 @@ class FakeMud:
         self.play = None  # optional: command -> output (without prompt), or None to fall through
         self.autoloot = True
         self.moves = 100  # shown in the bot prompt
+        self.waiting_page: str | None = None  # the rest of a page pushed with push_page, until Return
         self._writers: list = []
 
     def push(self, text: str) -> None:
         """Send unprompted output (someone's tell, a combat round) to every playing client, ending in a prompt."""
         for w in self._writers:
             w.write((text + self.bot_prompt()).encode("latin-1"))
+
+    def push_page(self, first: str, rest: str) -> None:
+        """Send unprompted output long enough to page, as Xania does: ``first``, then "[Hit Return to continue]" in
+        place of a prompt. Until Return, the next line is taken by the pager: an empty one shows ``rest``, anything
+        else cancels the page and is dropped (MudImpl.cpp, Descriptor::show_next_page)."""
+        self.waiting_page = rest
+        for w in self._writers:
+            w.write((first + "[Hit Return to continue]\n\r").encode("latin-1"))
 
     def bot_prompt(self) -> str:
         return f"<bot 20/20 100/100 {self.moves}/100 1000 0 0>\n\r"
@@ -107,6 +116,10 @@ class FakeMud:
             self._writers.append(writer)
             while True:
                 cmd = await line()
+                if self.waiting_page is not None:
+                    rest, self.waiting_page = self.waiting_page, None
+                    out((rest if not cmd.strip() else "") + prompt)
+                    continue
                 if self.play and not cmd.startswith(("prompt ", "scroll ")) and cmd != "quit":
                     reply = self.play(cmd)
                     if reply is not None:
@@ -121,6 +134,8 @@ class FakeMud:
                     self.autoloot = not getattr(self, "autoloot", True)
                     out(("Automatic corpse looting set." if self.autoloot else "Autolooting removed.") + "\n\r"
                         + prompt)
+                elif cmd.startswith("gtell "):
+                    out(f"You tell the group '{cmd[6:]}'.\n\r" + prompt)
                 elif cmd == "look":
                     out(ROOM + prompt)
                 elif cmd == "long":
