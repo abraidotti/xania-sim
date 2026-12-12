@@ -5,6 +5,8 @@ The bots' autoloot default (off: they loot by hand) is checked here too."""
 import asyncio
 import re
 
+import pytest
+
 from xania_sim.core.director import Director
 from xania_sim.core.session import Bot, Profile
 from xania_sim.core.telnet import Connection
@@ -50,16 +52,17 @@ async def test_title_abuts_every_punctuation_mark(mud, names):
     assert bracket == f"{name}(sim alt)", f"unexpected who line for title '(sim alt)': {bracket!r}"
 
 
-async def _fighting(d: Director, name: str) -> str:
-    """Who ``name`` is fighting, from act_wiz.cpp do_mstat's "Fighting: <name>" line ("" for nobody)."""
-    r = await d.do(f"stat mob {name}", expect=r"Fighting: .*")
+async def _fighting(d: Director, name: str, at: int | None = None) -> str:
+    """Who ``name`` is fighting, from act_wiz.cpp do_mstat's "Fighting: <name>" line ("" for nobody). With ``at``,
+    the lookup starts in that room (get_char_world tries the room first)."""
+    r = await d.do(f"{f'at {at} ' if at else ''}stat mob {name}", expect=r"Fighting: .*")
     m = re.search(r"Fighting: (.*)", r)
     return "" if m is None or m.group(1).strip() == "(none)" else m.group(1).strip()
 
 
-async def _attacked_within(d: Director, name: str, seconds: int) -> str:
+async def _attacked_within(d: Director, name: str, seconds: int, at: int | None = None) -> str:
     for _ in range(seconds):
-        if who := await _fighting(d, name):
+        if who := await _fighting(d, name, at):
             return who
         await asyncio.sleep(1)
     return ""
@@ -199,3 +202,69 @@ async def test_reboot_sends_a_reconnected_player_to_the_login_screen(mud, names)
     assert f"for {back.name}." not in log, (
         f"{back.name}, who had reconnected, was logged back in after the reboot: mattgodbolt/xania#178 looks fixed, "
         f"so move this check to test_live_fixed.py and flip it\n{connects}")
+
+
+async def test_spec_guard_makes_frankenstein_attack_his_own_servant(mud, names):
+    """special.cpp spec_guard attacks whoever in its room is fighting (not the guard) with the lowest alignment under
+    300, whoever started it and whatever the guard's own alignment (as ROM 2.4b6 does). Doctor Frankenstein (18108,
+    alignment -1000, spec_guard and AssistAlign) stands in The Lab (18103) with Igor (18107, -500), "waiting to help
+    his master". When a good player (750, so never a candidate) fights Igor, Igor is the only candidate, so
+    Frankenstein screams "PROTECT THE INNOCENT!!" and attacks Igor.
+
+    It's a race: spec_guard runs every PULSE_MOBILE (4 s) and check_assist's AssistAlign makes him help Igor with a
+    coin flip every PULSE_VIOLENCE (3 s), so each fight he joins one side or the other. Up to 8 fights, each stopped
+    the moment he picks a side; it passes at the first attack on Igor. If he picked Igor even one fight in three, 8
+    misses in a row would be about 4% likely. The control: he joins every fight within 12 s, so a fight without him
+    means the stage is wrong, not the bug gone.
+
+    Once fixed (guards judge the aggressor, or Frankenstein loses spec_guard), he always sides with Igor and this
+    fails: move it to test_live_fixed.py and flip it."""
+    bot = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await bot.enter(Profile(alignment="g"))
+    d = await Director.create(mud)
+    sides = []
+    try:
+        await d.advance(bot.name, 91)
+        # survives Igor and the doctor together; do_mset is silent when it works
+        await d.do(f"set char {bot.name} hp 30000", expect=None)
+        await d.goto(3001)  # the director stays out of the Lab
+        await d.do(f"transfer {bot.name} 18103", expect=re.compile(r"^Ok\.$|They aren't here|No such location", re.M))
+        # "at 18103": get_char_world looks in the room first, so these find the Lab's Igor, not Igor the weaponsmith
+        for mob in ("igor", "frankenstein"):  # do_mstat's "Room: <vnum>": both where their resets put them
+            r = await d.do(f"at 18103 stat mob {mob}", expect=r"Room: \d+|They aren't here")
+            assert re.search(r"Room: 18103\b", r), f"{mob} isn't in the Lab (18103), so the check can't run:\n{r}"
+        # Igor hides (his file's affects HPQVX include hide), so a player without detect hidden can't target him:
+        # he drops it here (do_visible), which changes nothing spec_guard or check_assist look at.
+        await d.do("at 18103 force igor visible", expect=r"Ok\.|They aren't")
+        for _ in range(8):
+            await d.restore(bot.name)
+            await d.do("at 18103 restore igor", expect=r"Ok\.|They aren't")
+            # Read everything up to now (advance's level-ups page, and a pending pager would swallow the next
+            # command): a say, and wait for its echo.
+            await bot.do("say ready", expect=r"You say 'ready'", timeout=20)
+            r = await bot.do("kill igor", expect=None)
+            if not await _attacked_within(d, "igor", 3, at=18103):
+                more = [(await bot.listen(1)).text for _ in range(3)]
+                pytest.fail("the bot's attack on Igor didn't start a fight, so the check can't run:\n"
+                            + r.text + "\n".join(more))
+            side = await _attacked_within(d, "frankenstein", 12, at=18103)
+            if not side:
+                stats = [await d.do(f"at 18103 stat mob {m}", expect=r"Fighting: .*") for m in ("igor", "frankenstein")]
+                pos = [ln for st in stats for ln in st.splitlines() if re.search(r"Position|Fighting|^Hp:", ln)]
+                pytest.fail("Doctor Frankenstein joined no fight within 12 s, so the stage is wrong and proved "
+                            f"nothing\nkill: {r.text}\n" + "\n".join(pos))
+            sides.append(side)
+            await d.do("at 18103 peace", expect=r"Ok\.")
+            if "igor" in side.lower():
+                break
+    finally:
+        try:
+            await d.do("at 18103 peace", expect=r"Ok\.")
+            await d.restore(bot.name)
+        finally:
+            await d.close()
+    await bot.quit()
+    print(f"Doctor Frankenstein attacked, fight by fight: {sides}")
+    if not any("igor" in s.lower() for s in sides):
+        pytest.fail(f"looks fixed: Doctor Frankenstein sided with Igor in all {len(sides)} fights ({sides}); "
+                    "move me to test_live_fixed.py and flip me")
