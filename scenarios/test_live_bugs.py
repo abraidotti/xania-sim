@@ -268,3 +268,96 @@ async def test_spec_guard_makes_frankenstein_attack_his_own_servant(mud, names):
     if not any("igor" in s.lower() for s in sides):
         pytest.fail(f"looks fixed: Doctor Frankenstein sided with Igor in all {len(sides)} fights ({sides}); "
                     "move me to test_live_fixed.py and flip me")
+
+
+async def _guards_target(d: Director, room: int, seconds: int) -> str:
+    """Who the first two cityguards in ``room`` fight within ``seconds`` ("" if neither joins a fight)."""
+    for _ in range(seconds):
+        for n in (1, 2):
+            r = await d.do(f"at {room} stat mob {n}.cityguard", expect=r"Fighting: .*|They aren't here")
+            m = re.search(r"Fighting: (.*)", r)
+            if m and m.group(1).strip() != "(none)":
+                return m.group(1).strip()
+        await asyncio.sleep(1)
+    return ""
+
+
+async def _start_fight(d: Director, bot: Bot, room: int, mob: str) -> None:
+    """``bot`` attacks ``mob`` in ``room``; fails the test if no fight starts."""
+    await bot.do("say ready", expect=r"You say 'ready'", timeout=20)  # read everything first (see the skill)
+    r = await bot.do(f"kill {mob}", expect=None)
+    for _ in range(3):
+        if (await _fighting(d, mob, at=room)):
+            return
+        await asyncio.sleep(1)
+    pytest.fail(f"{bot.name}'s attack on {mob} didn't start a fight, so the check can't run:\n{r.text}")
+
+
+async def test_spec_guard_attacks_a_neutral_player_but_not_a_good_one_for_the_same_fight(mud, names):
+    """special.cpp spec_guard attacks the lowest-alignment fighter in its room if it's under 300 (abraidotti/xania#38).
+    So for the same fight, against the Midgaard janitor (3061, alignment 900), a neutral player (0) is attacked and a
+    good one (750) isn't. At the East Gate (3041), where two sentinel cityguards (3067, spec_guard) stand:
+
+    - control: a good bot fights "the resident" (10088, -500, no affects, specs or assist flags), loaded there; the
+      guards join against the resident. Every option on #38 keeps this, so a quiet guard here means a broken stage;
+    - the same good bot fights the janitor: no guard joins in 12 s (spec_guard runs every 4 s and, with a candidate,
+      always acts, so 3 chances);
+    - a neutral bot fights the janitor: a guard attacks the bot.
+
+    Both bots stay at level 1 (no advance, so no pager) with 30,000 hp, and the mobs get 30,000 hp too, so no fight
+    ends early (the janitor is Wimpy and would flee). Once #38 changes the rule, one of the two janitor halves fails
+    and says which way it changed: move this to test_live_fixed.py and flip it to the new behaviour."""
+    room = 3041
+    good = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    neutral = Bot(names(), "simpass1", host=mud.host, port=mud.port)
+    await good.enter(Profile(alignment="g"))
+    await neutral.enter(Profile(alignment="n"))
+    d = await Director.create(mud)
+    try:
+        await d.goto(3001)  # the director stays out of the gate
+        for bot in (good, neutral):
+            await d.do(f"set char {bot.name} hp 30000", expect=None)  # silent when it works
+            await d.restore(bot.name)
+        await d.do(f"transfer {good.name} {room}", expect=re.compile(r"^Ok\.$|They aren't here|No such location", re.M))
+        for vnum, kw in ((10088, "resident"), (3061, "janitor")):
+            r = await d.do(f"at {room} load mob {vnum}", expect=r"Ok\.|No mob")
+            assert "Ok." in r, f"couldn't load mob {vnum}: {r}"
+            await d.do(f"at {room} set char {kw} hp 30000", expect=None)
+            await d.do(f"at {room} restore {kw}", expect=r"Ok\.|They aren't")
+        r = await d.do(f"at {room} stat mob 1.cityguard", expect=r"Room: \d+|They aren't here")
+        assert re.search(rf"Room: {room}\b", r), f"no cityguard at the East Gate, so the check can't run:\n{r}"
+
+        await _start_fight(d, good, room, "resident")
+        control = await _guards_target(d, room, 12)
+        await d.do(f"at {room} peace", expect=r"Ok\.")
+        await d.do(f"at {room} purge resident", expect=None)
+        assert "resident" in control.lower(), (
+            f"the cityguards didn't join against an evil resident (they fought {control or 'nobody'}), so the stage "
+            "is wrong and the check proved nothing")
+
+        await _start_fight(d, good, room, "janitor")
+        good_half = await _guards_target(d, room, 12)
+        await d.do(f"at {room} peace", expect=r"Ok\.")
+
+        await d.do(f"transfer {good.name} 3001", expect=re.compile(r"^Ok\.$|They aren't here", re.M))
+        await d.do(f"transfer {neutral.name} {room}", expect=re.compile(r"^Ok\.$|They aren't here", re.M))
+        await d.do(f"at {room} restore janitor", expect=r"Ok\.|They aren't")
+        await _start_fight(d, neutral, room, "janitor")
+        neutral_half = await _guards_target(d, room, 12)
+    finally:
+        try:
+            await d.do(f"at {room} peace", expect=r"Ok\.")
+        finally:
+            await d.close()
+    await good.quit()
+    await neutral.quit()
+    print(f"control: {control}; good vs janitor: {good_half or 'nobody'}; neutral vs janitor: {neutral_half or 'nobody'}")
+    if good_half:
+        pytest.fail(f"looks changed: a cityguard attacked {good_half} when a good player fought the janitor, so good "
+                    "players are no longer exempt (abraidotti/xania#38 option C?); move me to test_live_fixed.py "
+                    "and flip me")
+    if not neutral_half:
+        pytest.fail("looks changed: no cityguard attacked a neutral player fighting the janitor "
+                    "(abraidotti/xania#38 option B?); move me to test_live_fixed.py and flip me")
+    assert neutral.name.lower() in neutral_half.lower(), (
+        f"a cityguard joined the neutral player's fight against the janitor, but attacked {neutral_half}")
