@@ -39,19 +39,20 @@ def set_checkout(linux_path: str) -> None:
     global XANIA
     XANIA = linux_path
 
-_START = """
+# Where the MUD runs: the checkout, the data dir and the environment doorman and xania share.
+_SETUP = """
 set -e
 X={xania}
 D={data}
 test -x "$X/install/bin/xania" || {{ echo "NO_BUILD $X/install/bin/xania"; exit 3; }}
-{wipe}mkdir -p "$D/player" "$D/gods" "$D/system" "$D/log"
-test -f "$D/log/xania.log" && mv "$D/log/xania.log" "$D/log/xania-$(date +%s).log"
+"""
+_ENV = """
 AREA="$X/area/"
 {area_list}export MUD_PORT={port} MUD_AREA_DIR="$AREA" MUD_HTML_DIR="$X/html/" MUD_DATA_DIR="$D/"
 export XANIA_SIM_OWNER={owner}  # the Python process this MUD belongs to: once it's gone, the MUD is a leftover
 cd "$X"
-"$X/install/bin/doorman" > "$D/log/doorman.log" 2>&1 & echo $! > "$D/doorman.pid"
-sleep 0.5
+"""
+_XANIA = """
 if [ "{gdb}" != 0 ] && command -v gdb > /dev/null; then
     # Under gdb: if xania crashes, the backtrace lands in its log. Signals xania handles itself pass straight through.
     gdb -q -batch -nx -ex "set pagination off" -ex "set confirm off" \\
@@ -64,6 +65,18 @@ fi
 echo STARTED
 wait
 """
+_START = _SETUP + """{wipe}mkdir -p "$D/player" "$D/gods" "$D/system" "$D/log"
+test -f "$D/log/xania.log" && mv "$D/log/xania.log" "$D/log/xania-$(date +%s).log"
+""" + _ENV + """"$X/install/bin/doorman" > "$D/log/doorman.log" 2>&1 & echo $! > "$D/doorman.pid"
+sleep 0.5
+""" + _XANIA
+
+# xania again, with doorman still up: once the xania that's running has stopped by itself (an immortal's reboot).
+_RELAUNCH = _SETUP + """pid=$(cat "$D/xania.pid")
+for i in $(seq 80); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+kill -0 "$pid" 2>/dev/null && {{ echo "STILL_RUNNING $pid"; exit 4; }}
+mv "$D/log/xania.log" "$D/log/xania-$(date +%s).log"
+""" + _ENV + _XANIA
 
 
 DOORMAN_BIND_FAILED = "Unable to bind to address"
@@ -175,6 +188,7 @@ class TestMud:
         self.data_dir = f"/tmp/xania-sim/{port}"  # Linux path
         self.owner = os.getpid()  # recorded with the MUD's processes (XANIA_SIM_OWNER), for _leftover_pids
         self._proc: subprocess.Popen | None = None
+        self._relaunched: subprocess.Popen | None = None  # xania started again by relaunch_xania
 
     def run(self, script: str, check: bool = True) -> str:
         return run_bash(script, check)
@@ -277,6 +291,30 @@ class TestMud:
         return ("received signal" in log or "Assertion" in log or "terminated with signal" in log
                 or "ERROR: AddressSanitizer" in log)
 
+    async def relaunch_xania(self, timeout: float = 60) -> None:
+        """Start xania again after it has stopped by itself, as an immortal's ``reboot`` does, with doorman still up:
+        players' connections stay open, and doorman connects them to the new xania (retrying every 10 s). Returns once
+        doorman has seen it boot. Raises if xania hasn't stopped within 20 s or doesn't come back."""
+        booted = self.log("doorman").count("Xania has booted")
+        script = _RELAUNCH.format(xania=XANIA, data=shlex.quote(self.data_dir), port=self.port, owner=int(self.owner),
+                                  gdb=GDB, marker=BACKTRACE_MARKER, area_list=area_list_script(self.area_list))
+        if self._relaunched:
+            self._relaunched.kill()
+        self._relaunched = subprocess.Popen(_bash(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT)
+        self._relaunched.stdin.write(script.encode())
+        self._relaunched.stdin.close()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._relaunched.poll() is not None:
+                out = self._relaunched.stdout.read().decode("utf-8", "replace") if self._relaunched.stdout else ""
+                raise RuntimeError(f"xania didn't start again:\n{out}\n{self.log('xania')[-2000:]}")
+            if self.log("doorman").count("Xania has booted") > booted:
+                return
+            await asyncio.sleep(0.5)
+        raise RuntimeError(f"doorman didn't see xania boot again within {timeout:g}s:\n"
+                           f"{self.log('doorman')[-1500:]}")
+
     async def restart(self) -> None:
         """Stop what's left (doorman) and start again, keeping players and logs."""
         await self.stop()
@@ -291,12 +329,13 @@ class TestMud:
         self.run(f"test -f {d}/xania.pid && pkill -TERM -P $(cat {d}/xania.pid) 2>/dev/null; sleep 0.5; "
                  f"for p in xania doorman; do test -f {d}/$p.pid && kill $(cat {d}/$p.pid) 2>/dev/null; done; true",
                  check=False)
-        if self._proc:
-            try:
-                self._proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-            self._proc = None
+        for proc in (self._proc, self._relaunched):
+            if proc:
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        self._proc = self._relaunched = None
 
     async def __aenter__(self) -> TestMud:
         await self.start()

@@ -22,6 +22,13 @@ class LoginError(Exception):
     pass
 
 
+class SyncError(Exception):
+    pass
+
+
+MAX_PAGES = 50  # a waiting page longer than this many pages means something is wrong: stop
+
+
 @dataclass(frozen=True)
 class Profile:
     """Choices at character creation. Names as the MUD lists them (see xania_explorer.api.pc_races/classes)."""
@@ -83,6 +90,7 @@ class Bot:
         self.conn: Connection | None = None
         self.prompt: P.Prompt | None = None
         self.created = False
+        self._syncs = 0
         # callables (text, prompt) told about every chunk of output read while playing, e.g. events.Recorder.feed
         self.observers: list = []
 
@@ -145,9 +153,16 @@ class Bot:
         The MUD also prompts on its own (regen ticks, combat rounds, other people's actions), so a prompt doesn't
         always end *this* command's reply. With ``expect`` (a regex the reply must contain), reading goes on past
         prompts until it appears; if it never does, the response comes back after ``timeout`` with
-        ``complete=False``. Unprompted output read along the way is included in ``text``."""
+        ``complete=False``. Unprompted output read along the way is included in ``text``, except what was read while
+        pressing Return through a page left waiting before the command (that goes to the observers only)."""
         assert self.conn, "call enter() first"
         pattern = re.compile(expect, re.M) if isinstance(expect, str) else expect
+        try:
+            await self._finish_page(timeout)
+        except Timeout:
+            if pattern is None or self.prompt is None:
+                raise
+            return Response(command, "", self.prompt, complete=False)  # not sent: the page never finished
         await self.conn.send(command)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -169,6 +184,48 @@ class Bot:
             if pattern is None or pattern.search(text):
                 return Response(command, text, self.prompt)
             text += "\n"
+
+    async def sync(self, timeout: float = 10) -> Response:
+        """Read everything the MUD has sent so far: send a private echo with a fresh token and read up to it. Commands
+        run in order, so once the echo is back, every earlier command's output has been read (and is in ``text``).
+        ``gtell`` echoes to the sender even outside a group and while asleep, and no mob trigger hears it
+        (act_comm.cpp do_gtell); outside a group nobody else sees it, but the bot's group members get
+        "<Name> tells the group 'sync-N'". Raises SyncError if the echo doesn't come within ``timeout``."""
+        self._syncs += 1
+        token = f"sync-{self._syncs}"
+        r = await self.do(f"gtell {token}", expect=rf"You tell the group '{token}'|Your message didn't get through",
+                          timeout=timeout)
+        if not r.complete or "didn't get through" in r.text:
+            raise SyncError(f"{self.name}: no echo of {token!r} within {timeout} s:\n{r.text[-400:]}")
+        return r
+
+    async def _finish_page(self, timeout: float) -> None:
+        """While a page of output waits for Return, Xania hands the next input to the pager, which drops it (MudImpl.cpp
+        game loop -> Descriptor::show_next_page): a level-up's lines that arrived while nobody was reading would
+        swallow the next command. So before sending one, press Return through any page already waiting; the text
+        read goes to the observers. Raises Timeout if it isn't through within ``timeout``, and SyncError after
+        pressing Return MAX_PAGES times."""
+        if not P.page_pending(await self.conn.take_available()):
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        presses = 0
+        while True:
+            left = deadline - loop.time()
+            if left <= 0:
+                raise Timeout((P.PROMPT, P.HIT_RETURN), self.conn.buffered)
+            before, m = await self.conn.expect(P.PROMPT, P.HIT_RETURN, timeout=left)
+            self._tell(before)
+            rest = self.conn.buffered
+            if m.re is P.PROMPT:
+                self.prompt = P.parse_prompt(m)
+                if not P.page_pending(rest):
+                    return
+            elif not P.HIT_RETURN.search(rest) and not P.PROMPT.search(rest):
+                if presses == MAX_PAGES:
+                    raise SyncError(f"{self.name}: still paging after pressing Return {MAX_PAGES} times")
+                await self.conn.send("")  # the page that's waiting
+                presses += 1
 
     async def listen(self, timeout: float) -> Response:
         """Wait (without sending anything) for the MUD's next prompt, e.g. a combat round. ``complete=False`` if
