@@ -12,8 +12,8 @@ from xania_sim.core.director import Director, DirectorError, wait_for
 from xania_sim.core.session import Bot, Profile
 
 
-def mstat(name: str, room: int, hp: int, max_hp: int, position: str = "standing", fighting: str = "(none)") -> str:
-    """The lines act_wiz.cpp do_mstat sends, in its order, for a mob."""
+def mstat(name: str, room: int, hp: int, max_hp: int, position: str = "Standing", fighting: str = "(none)") -> str:
+    """The lines act_wiz.cpp do_mstat sends, in its order, for a mob (Position.cpp name(): the enum's name)."""
     return (f"Name: {name}     Clan: (none)     Rank: (none).\n\r"
             f"Vnum: 18107  Format: npc  Race: human  Sex: male  Room: {room}\n\r"
             "Count: 1  Killed: 0\n\r"
@@ -30,8 +30,8 @@ def mstat(name: str, room: int, hp: int, max_hp: int, position: str = "standing"
 # --- parsers ------------------------------------------------------------------------------------------------------
 
 def test_parse_mstat_reads_the_fields_checks_use():
-    s = P.parse_mstat(mstat("igor servant", 18103, 25, 300, "fighting", "Bob").replace("\r", ""))
-    assert (s.name, s.room, s.hp, s.max_hp, s.position, s.fighting) == ("igor servant", 18103, 25, 300, "fighting",
+    s = P.parse_mstat(mstat("igor servant", 18103, 25, 300, "Fighting", "Bob").replace("\r", ""))
+    assert (s.name, s.room, s.hp, s.max_hp, s.position, s.fighting) == ("igor servant", 18103, 25, 300, "Fighting",
                                                                           "Bob")
     assert P.parse_mstat(mstat("igor", 18103, 1, 1).replace("\r", "")).fighting == ""
 
@@ -87,8 +87,11 @@ class Stage:
         self.fighting = "(none)"
         self.loaded = False
         self.attackable = True
+        self.director_room: int | None = None  # do_at refuses the director's own room
 
     def __call__(self, cmd: str) -> str | None:
+        if self.director_room is not None and cmd.startswith(f"at {self.director_room} "):
+            return "But that's in here.......\n\r"
         cmd = re.sub(r"^at \d+ ", "", cmd)
         if cmd == "load mob 18107":
             self.loaded = True
@@ -98,6 +101,9 @@ class Stage:
                 return "Hp range is 1 to 30,000 hit points.\n\r"
             self.max_hp = int(m.group(2))
             return ""  # silent when it works
+        if cmd == "peace":
+            self.fighting = "(none)"
+            return "Ok.\n\r"
         if cmd == "restore igor":
             self.hp = self.max_hp
             return "Ok.\n\r"
@@ -163,3 +169,50 @@ async def test_start_fight_confirms_the_target_fights_the_bot():
             await d.start_fight(bot, "igor", at=18103, seconds=0.5)
         await bot.quit()
         await d.close()
+
+
+async def test_at_the_directors_own_room_runs_the_command_there():
+    """do_at only says "But that's in here......." for the director's own room, so the helpers run it without at."""
+    async with FakeMud() as mud:
+        d = await _director(mud)
+        mud.play = stage = Stage("Bob")
+        stage.loaded, stage.fighting, stage.director_room = True, "Bob", 18103
+        start = time.monotonic()
+        assert (await d.stat("igor", at=18103)).fighting == "Bob"
+        await d.peace(at=18103)
+        assert await d.fighting("igor", at=18103) == ""
+        await d.set_char("igor", "hp", 500, at=18103)
+        assert stage.max_hp == 500
+        assert time.monotonic() - start < 3, "a helper waited out its timeout on 'But that's in here'"
+        await d.close()
+
+
+async def test_set_char_ignores_an_earlier_commands_refusal():
+    async with FakeMud() as mud:
+        d = await _director(mud)
+        mud.play = Stage("Bob")
+        mud.push("They aren't here.\n\r")  # a late reply to something earlier, still unread
+        await asyncio.sleep(0.1)
+        await d.set_char("igor", "hp", 500)  # silent: it worked
+        await d.close()
+
+
+async def test_start_fight_wants_the_bot_itself_not_a_name_containing_it():
+    async with FakeMud() as mud:
+        d = await _director(mud)
+        bot = Bot("bob", "pass123", port=mud.port)
+        await bot.enter(Profile())
+        mud.play = stage = Stage("Bob12")  # kill makes Igor fight Bob12, not Bob
+        stage.loaded = True
+        with pytest.raises(DirectorError, match="fighting Bob12"):
+            await d.start_fight(bot, "igor", at=18103, seconds=0.5)
+        await bot.quit()
+        await d.close()
+
+
+def test_set_refused_matches_do_mset_lines_not_chatter():
+    from xania_sim.core.director import SET_REFUSED
+    for line in ("Hp range is 1 to 30,000 hit points.", "Training session range is 0 to 50 sessions.",
+                 "Dexterity ranges is 3 to 25.", "They aren't here.", "That is not a valid race."):
+        assert SET_REFUSED.search(f"<bot 1/1 1/1 1/1 0 0 0>\n{line}\n"), line
+    assert not SET_REFUSED.search("Bob says 'that is not a valid plan, its range is too short'\n")

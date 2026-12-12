@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from fake_mud import FakeMud
-from xania_sim.core.session import Bot, LoginError, Profile, SyncError
+from xania_sim.core.session import MAX_PAGES, Bot, LoginError, Profile, SyncError
 
 
 async def test_creates_a_character_and_sets_the_prompt(tmp_path):
@@ -88,4 +88,29 @@ async def test_sync_raises_when_no_echo_comes():
         mud.play = lambda cmd: "Huh?\n\r" if cmd.startswith("gtell") else None
         with pytest.raises(SyncError, match="sync-1"):
             await bot.sync(timeout=0.5)
+        await bot.quit()
+
+
+async def test_a_page_that_never_finishes_gives_an_incomplete_response():
+    async with FakeMud() as mud:
+        bot = Bot("pager", "pass123", port=mud.port)
+        await bot.enter(Profile())
+        mud.page_hangs = True
+        mud.push_page("You raise a level!!\n\r", "never sent\n\r")
+        await asyncio.sleep(0.2)
+        r = await bot.do("look", expect=r"\[Exits:", timeout=0.5)
+        assert not r.complete and "look" not in mud.received
+        await bot.close()
+
+
+async def test_many_prompts_before_a_waiting_page_are_not_pages():
+    """Only Returns count toward MAX_PAGES: a bot left unread through a long fight has many prompts queued."""
+    async with FakeMud() as mud:
+        bot = Bot("pager", "pass123", port=mud.port)
+        await bot.enter(Profile())
+        for i in range(MAX_PAGES + 10):
+            mud.push(f"round {i}\n\r")
+        mud.push_page("You raise a level!!\n\r", "Your gain is: 12 hp.\n\r")
+        await asyncio.sleep(0.3)
+        assert (await bot.do("look")).has(r"^Entrance to Mud School$")
         await bot.quit()

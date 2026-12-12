@@ -279,8 +279,7 @@ async def test_spec_guard_attacks_a_neutral_player_but_not_a_good_one_for_the_sa
             await d.set_char(bot.name, "hp", 30000)
             await d.restore(bot.name)
         await d.transfer(good.name, room)
-        for vnum, kw in ((10088, "resident"), (3061, "janitor")):
-            await d.load_mob(vnum, kw, at=room, hp=30000)
+        await d.load_mob(10088, "resident", at=room, hp=30000)
         s = await d.stat("1.cityguard", at=room)
         assert s and s.room == room, f"no cityguard at the East Gate, so the check can't run: {s}"
 
@@ -292,13 +291,15 @@ async def test_spec_guard_attacks_a_neutral_player_but_not_a_good_one_for_the_sa
             f"the cityguards didn't join against an evil resident (they fought {control or 'nobody'}), so the stage "
             "is wrong and the check proved nothing")
 
+        # the janitor wanders (act StayArea | Wimpy, not Sentinel): a fresh one for each half, fought at once
+        await d.load_mob(3061, "janitor", at=room, hp=30000)
         await d.start_fight(good, "janitor", at=room)
         good_half = await _guards_target(d, room, 12)
         await d.peace(at=room)
 
         await d.transfer(good.name, 3001)
         await d.transfer(neutral.name, room)
-        await d.restore("janitor", at=room)
+        await d.load_mob(3061, "janitor", at=room, hp=30000)
         await d.start_fight(neutral, "janitor", at=room)
         neutral_half = await _guards_target(d, room, 12)
     finally:

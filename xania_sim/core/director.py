@@ -28,9 +28,12 @@ LEVEL = 100  # Constants.hpp IMPLEMENTOR
 NAME = "Directrix"
 PASSWORD = "directorpass1"
 OK = r"Ok\.|done|You|They|is now|set|Syntax|isn't|not found|No such|Huh"
-# act_wiz.cpp do_mset says nothing when it works; these are its refusals
-SET_REFUSED = (r"range is|ranges is|Invalid sex|Mobiles have no class|Available classes|Not on PC's|Not on NPC's|"
-               r"Specify a|not a valid|They aren't here|^Syntax:")
+# act_wiz.cpp do_mset says nothing when it works; these are its refusals, each a line of its own
+SET_REFUSED = re.compile(r"^(?:[\w ]+ ranges? is |Invalid sex|Mobiles have no class|Available classes|Not on PC's|"
+                         r"Not on NPC's|Specify a |That is not a valid|They aren't here|Syntax:)", re.M)
+# act_wiz.cpp do_at, when the room is the director's own: the command isn't run
+SAME_ROOM = "But that's in here"
+_AT = re.compile(r"^at \S+ ")
 
 
 async def wait_for(predicate: Callable[[], Awaitable[T]], seconds: float, interval: float = 1.0) -> T:
@@ -104,8 +107,19 @@ class Director:
         except Exception:
             await self.bot.close()
 
-    async def do(self, command: str, expect: str | None = OK, timeout: float = 10) -> str:
-        return (await self.bot.do(command, expect=expect, timeout=timeout)).text
+    async def do(self, command: str, expect: str | re.Pattern | None = OK, timeout: float = 10) -> str:
+        """Run ``command``. ``at <room> <cmd>`` in the director's own room only gets "But that's in here......."
+        (act_wiz.cpp do_at), so then ``<cmd>`` is run without the ``at``."""
+        if not _AT.match(command):
+            return (await self.bot.do(command, expect=expect, timeout=timeout)).text
+        if isinstance(expect, re.Pattern):
+            either = re.compile(rf"(?:{expect.pattern})|{SAME_ROOM}", expect.flags)
+        else:
+            either = rf"(?:{expect})|{SAME_ROOM}" if expect is not None else None
+        text = (await self.bot.do(command, expect=either, timeout=timeout)).text
+        if SAME_ROOM in text:
+            return (await self.bot.do(_AT.sub("", command, count=1), expect=expect, timeout=timeout)).text
+        return text
 
     # --- stage setting -------------------------------------------------------------------------------------------
 
@@ -123,10 +137,12 @@ class Director:
         return await self.do(cmd, expect=None)
 
     async def set_char(self, name: str, field: str, value: int | str, at: int | None = None) -> str:
-        """``set char``, which is silent when it works: read up to a sync, and raise DirectorError on a refusal."""
-        r = await self.bot.do(f"{_at(at)}set char {name} {field} {value}", expect=None)
-        text = r.text + (await self.bot.sync()).text
-        if re.search(SET_REFUSED, text, re.M):
+        """``set char``, which is silent when it works: sync, send it, read up to a second sync, and raise
+        DirectorError on a refusal. The first sync keeps an earlier command's late reply from counting as one."""
+        await self.bot.sync()
+        text = await self.do(f"{_at(at)}set char {name} {field} {value}", expect=None)
+        text += (await self.bot.sync()).text
+        if SET_REFUSED.search(text):
             raise DirectorError(f"set char {name} {field} {value}: {text.strip()[-200:]}")
         return text
 
@@ -169,7 +185,7 @@ class Director:
         await bot.sync()
         r = await bot.do(f"kill {target}", expect=None)
         who = await wait_for(lambda: self.fighting(target, at), seconds)
-        if bot.name.lower() not in who.lower():
+        if who.lower() != bot.name.lower():
             s = await self.stat(target, at)
             raise DirectorError(f"{bot.name}'s attack on {target} didn't start a fight with it "
                                 f"(it's fighting {who or 'nobody'}, position {s.position if s else '?'}):\n{r.text}")

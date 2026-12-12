@@ -23,6 +23,7 @@ class FakeMud:
         self.autoloot = True
         self.moves = 100  # shown in the bot prompt
         self.waiting_page: str | None = None  # the rest of a page pushed with push_page, until Return
+        self.page_hangs = False  # True: Return on a waiting page gets nothing back (a stalled MUD)
         self._writers: list = []
 
     def push(self, text: str) -> None:
@@ -117,6 +118,8 @@ class FakeMud:
             while True:
                 cmd = await line()
                 if self.waiting_page is not None:
+                    if self.page_hangs:
+                        continue
                     rest, self.waiting_page = self.waiting_page, None
                     out((rest if not cmd.strip() else "") + prompt)
                     continue
